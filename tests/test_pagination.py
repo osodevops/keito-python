@@ -1,7 +1,8 @@
 import pytest
+from pydantic import ValidationError
 from pytest_httpx import HTTPXMock
 
-from keito import AsyncKeito, Keito
+from keito import AsyncKeito, Keito, KeitoServerError
 
 _BASE = "https://app.keito.ai/api/v2/time_entries"
 
@@ -131,3 +132,64 @@ async def test_async_pagination(httpx_mock: HTTPXMock):
     assert entries[1].id == "e2"
 
     await client.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("failed_page", [1, 2, 3])
+@pytest.mark.parametrize("failure", ["server", "validation"])
+async def test_resume_after_failed_page(httpx_mock: HTTPXMock, asynchronous, failed_page, failure):
+    for page in range(1, 4):
+        if page == failed_page:
+            if failure == "server":
+                httpx_mock.add_response(status_code=503, headers={"Retry-After": "1"})
+            else:
+                httpx_mock.add_response(json={"time_entries": [_make_entry("partial"), {}], "total_pages": 1})
+        httpx_mock.add_response(
+            json={"time_entries": [_make_entry(str(page))], "total_pages": 3, "per_page": 1, "total_entries": 3}
+        )
+
+    options = {"api_key": "test", "account_id": "account", "max_retries": 0}
+    client = AsyncKeito(**options) if asynchronous else Keito(**options)
+    iterator = client.time_entries.list(per_page=1)
+
+    async def advance():
+        return await iterator.__anext__() if asynchronous else next(iterator)
+
+    try:
+        seen = [(await advance()).id for _ in range(failed_page - 1)]
+        with pytest.raises(KeitoServerError if failure == "server" else ValidationError):
+            await advance()
+        assert iterator.page == (failed_page - 1 or None)
+        assert iterator.total_pages == (3 if failed_page > 1 else None)
+        assert [item.id for item in iterator.items] == (["1"] if failed_page > 1 else [])
+        remaining = [item.id async for item in iterator] if asynchronous else [item.id for item in iterator]
+        assert seen + remaining == ["1", "2", "3"]
+        expected = [1, 2, 3]
+        expected.insert(failed_page, failed_page)
+        assert [int(req.url.params["page"]) for req in httpx_mock.get_requests()] == expected
+    finally:
+        if asynchronous:
+            await client.close()
+        else:
+            client.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_resume_expenses_from_requested_page(httpx_mock, asynchronous):
+    options = {"api_key": "test", "account_id": "account", "max_retries": 0}
+    httpx_mock.add_response(status_code=502)
+    httpx_mock.add_response(json={"expenses": [], "total_pages": 2, "page": 2})
+    if asynchronous:
+        async with AsyncKeito(**options) as client:
+            iterator = client.expenses.list(page=2, project_id="p")
+            with pytest.raises(KeitoServerError):
+                await iterator.__anext__()
+            assert [item async for item in iterator] == []
+    else:
+        with Keito(**options) as client:
+            iterator = client.expenses.list(page=2, project_id="p")
+            with pytest.raises(KeitoServerError):
+                next(iterator)
+            assert list(iterator) == []
+    assert [dict(req.url.params) for req in httpx_mock.get_requests()] == [{"page": "2", "project_id": "p"}] * 2
+    assert iterator.page == 2
