@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/osodevops/keito-python/compare/v0.3.0...v0.3.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* retry failed list pages and honor server retry delays ([#5](https://github.com/osodevops/keito-python/issues/5)) ([013208a](https://github.com/osodevops/keito-python/commit/013208ad1d8e1b9c274ebf3b5758ba1a0bb1c588))
+
 ## [0.3.0](https://github.com/osodevops/keito-python/compare/v0.2.0...v0.3.0) (2026-11-01)
 
 
