@@ -3,7 +3,9 @@ from __future__ import annotations
 import contextlib
 import math
 import random
+import re
 import time
+from datetime import datetime, timezone
 from email.utils import format_datetime, parsedate_to_datetime
 from typing import Any, Optional, TypeVar
 from urllib.parse import urlsplit, urlunsplit
@@ -72,15 +74,42 @@ def _calculate_backoff(attempt: int) -> float:
     return base + jitter
 
 
+_RFC850 = re.compile(
+    r"(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), "
+    r"(\d{2})-([A-Z][a-z]{2})-(\d{2}) (\d{2}:\d{2}:\d{2}) GMT",
+    re.ASCII,
+)
+_ASCTIME = re.compile(
+    r"([A-Z][a-z]{2}) ([A-Z][a-z]{2}) ( [1-9]|[12]\d|3[01]) (\d{2}:\d{2}:\d{2}) (\d{4})", re.ASCII
+)
+
+
+def _canonical_http_date(header: str, now: float) -> str:
+    # RFC 9110 §5.6.7 requires UTC for asctime and a moving cutoff for RFC 850 years.
+    rfc850 = _RFC850.fullmatch(header)
+    if rfc850:
+        weekday, day, month, short_year, clock = rfc850.groups()
+        limit = datetime.fromtimestamp(now, timezone.utc).year + 50
+        year = limit - (limit - int(short_year)) % 100
+        return f"{weekday[:3]}, {day} {month} {year} {clock} GMT"
+    asctime = _ASCTIME.fullmatch(header)
+    if asctime:
+        weekday, month, day, clock, year_text = asctime.groups()
+        return f"{weekday}, {int(day):02d} {month} {year_text} {clock} GMT"
+    return header
+
+
 def _parse_retry_after(response: httpx.Response) -> Optional[float]:
     header = response.headers.get("retry-after", "").strip()
     if header.isascii() and header.isdecimal():
         return float(header)
     try:
+        now = time.time()
+        header = _canonical_http_date(header, now)
         date = parsedate_to_datetime(header)
         if date.tzinfo is None or format_datetime(date, usegmt=True) != header:
             return None
-        delay = date.timestamp() - time.time()
+        delay = date.timestamp() - now
         return delay if delay >= 0 else None
     except (ValueError, TypeError, OverflowError, OSError):
         return None

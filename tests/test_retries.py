@@ -1,9 +1,12 @@
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
 from keito import AsyncKeito, Keito, KeitoApiError, KeitoServerError
+from keito.core.http_client import _parse_retry_after
 
 _USER_JSON = {
     "id": "user_123",
@@ -82,6 +85,14 @@ def test_max_retries_zero(httpx_mock: HTTPXMock):
     [
         (503, "1", 1),
         (503, "Thu, 01 Jan 1970 00:00:04 GMT", 3),
+        (503, "Thursday, 01-Jan-70 00:00:04 GMT", 3),
+        (429, "Thu Jan  1 00:00:04 1970", 3),
+        (503, "Friday, 01-Jan-70 00:00:04 GMT", 0.5),
+        (429, "Thu Jan 01 00:00:04 1970", 0.5),
+        (429, "Thursday, 31-Feb-70 00:00:04 GMT", 0.5),
+        (503, "1970-01-01T00:00:04Z", 0.5),
+        (503, "Thursday, 01-Jan-70 00:01:02 GMT", None),
+        (429, "Thu Jan  1 00:01:02 1970", None),
         (429, "60", 60),
         (429, "0", 0),
         (429, "3seconds", 0.5),
@@ -121,3 +132,10 @@ async def test_bounded_retry_after(httpx_mock, monkeypatch, asynchronous, status
         assert await read() == []
         sleep.assert_called_once_with(delay)
         assert len(httpx_mock.get_requests()) == 2
+
+
+def test_rfc850_year_uses_current_century_window(monkeypatch):
+    now = datetime(2075, 1, 1, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr("time.time", lambda: now)
+    response = httpx.Response(429, headers={"Retry-After": "Tuesday, 01-Jan-75 00:00:20 GMT"})
+    assert _parse_retry_after(response) == 20

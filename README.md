@@ -547,7 +547,7 @@ Automatic retries with exponential backoff and jitter:
 - **Retried status codes:** 408, 429, 500, 502, 503, 504 for replay-safe requests
 - **Default retries:** 2 (configurable per-client or per-request)
 - **Backoff:** `min(2^(attempt-1) * 0.5s, 8s) + jitter`
-- **Retry-After:** For 429 and 503, the client accepts delay seconds or a GMT HTTP date. Delays over 60 seconds return the original error without an automatic retry. Invalid or expired values use the usual backoff.
+- **Retry-After:** For 429 and 503, the client accepts delay seconds or an HTTP date (IMF-fixdate, RFC 850 or asctime) in UTC. Delays over 60 seconds return the original error without an automatic retry. Invalid or expired values use the usual backoff.
 - **Mutation safety:** POST and PATCH are not retried unless an `Idempotency-Key` is supplied. Use it only on endpoints that support idempotency, and keep its value and request identical when retrying.
 - **Receipt safety:** multipart uploads are never retried automatically.
 
