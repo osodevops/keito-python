@@ -493,7 +493,9 @@ Every resource also exposes `.with_raw_response` for raw `httpx.Response` access
 
 ### Pagination
 
-List methods return iterators that automatically fetch pages:
+List methods automatically fetch pages, starting at the requested `page` or page 1.
+If a request or item validation fails, resuming the same iterator requests the failed page again.
+The iterator exposes metadata from the last successfully validated page.
 
 ```python
 # Auto-paginate through all results
@@ -545,7 +547,7 @@ Automatic retries with exponential backoff and jitter:
 - **Retried status codes:** 408, 429, 500, 502, 503, 504 for replay-safe requests
 - **Default retries:** 2 (configurable per-client or per-request)
 - **Backoff:** `min(2^(attempt-1) * 0.5s, 8s) + jitter`
-- **Retry-After:** Respected on 429 responses
+- **Retry-After:** For 429 and 503, the client accepts delay seconds or an HTTP date (IMF-fixdate, RFC 850 or asctime) in UTC. Delays over 60 seconds return the original error without an automatic retry. Invalid or expired values use the usual backoff.
 - **Mutation safety:** POST and PATCH are not retried unless an `Idempotency-Key` is supplied. Use it only on endpoints that support idempotency, and keep its value and request identical when retrying.
 - **Receipt safety:** multipart uploads are never retried automatically.
 

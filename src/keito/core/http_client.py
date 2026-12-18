@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import random
+import re
 import time
+from datetime import datetime, timezone
+from email.utils import format_datetime, parsedate_to_datetime
 from typing import Any, Optional, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
@@ -25,6 +29,7 @@ from keito.core.request_options import RequestOptions
 
 T = TypeVar("T")
 
+_MAX_RETRY_AFTER = 60.0
 _RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 _IDEMPOTENT_METHODS = {"GET", "PUT", "DELETE", "HEAD", "OPTIONS"}
 
@@ -69,14 +74,56 @@ def _calculate_backoff(attempt: int) -> float:
     return base + jitter
 
 
+_RFC850 = re.compile(
+    r"(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), "
+    r"(\d{2})-([A-Z][a-z]{2})-(\d{2}) (\d{2}:\d{2}:\d{2}) GMT",
+    re.ASCII,
+)
+_ASCTIME = re.compile(
+    r"([A-Z][a-z]{2}) ([A-Z][a-z]{2}) ( [1-9]|[12]\d|3[01]) (\d{2}:\d{2}:\d{2}) (\d{4})", re.ASCII
+)
+
+
+def _canonical_http_date(header: str, now: float) -> str:
+    # RFC 9110 §5.6.7 requires UTC for asctime and a moving cutoff for RFC 850 years.
+    rfc850 = _RFC850.fullmatch(header)
+    if rfc850:
+        weekday, day, month, short_year, clock = rfc850.groups()
+        limit = datetime.fromtimestamp(now, timezone.utc).year + 50
+        year = limit - (limit - int(short_year)) % 100
+        return f"{weekday[:3]}, {day} {month} {year} {clock} GMT"
+    asctime = _ASCTIME.fullmatch(header)
+    if asctime:
+        weekday, month, day, clock, year_text = asctime.groups()
+        return f"{weekday}, {int(day):02d} {month} {year_text} {clock} GMT"
+    return header
+
+
 def _parse_retry_after(response: httpx.Response) -> Optional[float]:
-    header = response.headers.get("retry-after")
-    if header is None:
-        return None
-    try:
+    header = response.headers.get("retry-after", "").strip()
+    if header.isascii() and header.isdecimal():
         return float(header)
-    except ValueError:
+    try:
+        now = time.time()
+        header = _canonical_http_date(header, now)
+        date = parsedate_to_datetime(header)
+        if date.tzinfo is None or format_datetime(date, usegmt=True) != header:
+            return None
+        delay = date.timestamp() - now
+        return delay if delay >= 0 else None
+    except (ValueError, TypeError, OverflowError, OSError):
         return None
+
+
+def _retry_delay(response: httpx.Response, attempt: int) -> float:
+    if response.status_code in {429, 503}:
+        delay = _parse_retry_after(response)
+        if delay is not None:
+            # Never retry earlier than requested or block indefinitely.
+            if delay > _MAX_RETRY_AFTER:
+                _raise_for_status(response)
+            return delay
+    return _calculate_backoff(attempt)
 
 
 def _raise_for_status(response: httpx.Response) -> None:
@@ -97,6 +144,8 @@ def _raise_for_status(response: httpx.Response) -> None:
 
     if status == 429:
         retry_after = _parse_retry_after(response)
+        if retry_after is not None and not math.isfinite(retry_after):
+            retry_after = None
         raise KeitoRateLimitError(retry_after=retry_after, **kwargs)
 
     if status in _ERROR_MAP:
@@ -203,13 +252,7 @@ class HttpClient:
                 if not is_idempotent:
                     _raise_for_status(response)
 
-                if response.status_code == 429:
-                    retry_after = _parse_retry_after(response)
-                    if retry_after is not None:
-                        time.sleep(retry_after)
-                        continue
-
-                time.sleep(_calculate_backoff(attempt + 1))
+                time.sleep(_retry_delay(response, attempt + 1))
                 continue
 
             _raise_for_status(response)
@@ -315,13 +358,7 @@ class AsyncHttpClient:
                 if not is_idempotent:
                     _raise_for_status(response)
 
-                if response.status_code == 429:
-                    retry_after = _parse_retry_after(response)
-                    if retry_after is not None:
-                        await asyncio.sleep(retry_after)
-                        continue
-
-                await asyncio.sleep(_calculate_backoff(attempt + 1))
+                await asyncio.sleep(_retry_delay(response, attempt + 1))
                 continue
 
             _raise_for_status(response)

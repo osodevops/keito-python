@@ -48,24 +48,21 @@ class SyncPageIterator(Generic[T]):
             self._exhausted = True
             return False
 
-        self._current_page += 1
-        self._params["page"] = self._current_page
+        next_page = self._params.get("page", 1) if self.page is None else self._current_page + 1
+        data = self._fetch_page(
+            params={**self._params, "page": next_page}, request_options=self._request_options
+        )
+        page_items = [self._model_cls.model_validate(item) for item in data.get(self._item_key, [])]
 
-        data = self._fetch_page(params=self._params, request_options=self._request_options)
-
+        # A failed fetch or invalid item must leave the same page available for retry.
+        if self.page is None:
+            self.items = page_items
+        self._current_page = next_page
         self._total_pages = data.get("total_pages", 1)
         self.total_entries = data.get("total_entries")
         self.total_pages = self._total_pages
         self.per_page = data.get("per_page")
-        self.page = self._current_page
-
-        raw_items = data.get(self._item_key, [])
-        page_items = [self._model_cls.model_validate(item) if isinstance(item, dict) else item for item in raw_items]
-
-        # Store items for direct access on first page
-        if self._current_page == 1:
-            self.items = page_items
-
+        self.page = next_page
         self._buffer = page_items
         self._buffer_index = 0
 
@@ -127,23 +124,21 @@ class AsyncPageIterator(Generic[T]):
             self._exhausted = True
             return False
 
-        self._current_page += 1
-        self._params["page"] = self._current_page
+        next_page = self._params.get("page", 1) if self.page is None else self._current_page + 1
+        data = await self._fetch_page(
+            params={**self._params, "page": next_page}, request_options=self._request_options
+        )
+        page_items = [self._model_cls.model_validate(item) for item in data.get(self._item_key, [])]
 
-        data = await self._fetch_page(params=self._params, request_options=self._request_options)
-
+        # A failed fetch or invalid item must leave the same page available for retry.
+        if self.page is None:
+            self.items = page_items
+        self._current_page = next_page
         self._total_pages = data.get("total_pages", 1)
         self.total_entries = data.get("total_entries")
         self.total_pages = self._total_pages
         self.per_page = data.get("per_page")
-        self.page = self._current_page
-
-        raw_items = data.get(self._item_key, [])
-        page_items = [self._model_cls.model_validate(item) if isinstance(item, dict) else item for item in raw_items]
-
-        if self._current_page == 1:
-            self.items = page_items
-
+        self.page = next_page
         self._buffer = page_items
         self._buffer_index = 0
 

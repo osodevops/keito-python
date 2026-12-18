@@ -1,7 +1,12 @@
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock, Mock
+
+import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
-from keito import Keito, KeitoServerError
+from keito import AsyncKeito, Keito, KeitoApiError, KeitoServerError
+from keito.core.http_client import _parse_retry_after
 
 _USER_JSON = {
     "id": "user_123",
@@ -72,3 +77,65 @@ def test_max_retries_zero(httpx_mock: HTTPXMock):
         client.users.me()
 
     assert len(httpx_mock.get_requests()) == 1
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "status,header,delay",
+    [
+        (503, "1", 1),
+        (503, "Thu, 01 Jan 1970 00:00:04 GMT", 3),
+        (503, "Thursday, 01-Jan-70 00:00:04 GMT", 3),
+        (429, "Thu Jan  1 00:00:04 1970", 3),
+        (503, "Friday, 01-Jan-70 00:00:04 GMT", 0.5),
+        (429, "Thu Jan 01 00:00:04 1970", 0.5),
+        (429, "Thursday, 31-Feb-70 00:00:04 GMT", 0.5),
+        (503, "1970-01-01T00:00:04Z", 0.5),
+        (503, "Thursday, 01-Jan-70 00:01:02 GMT", None),
+        (429, "Thu Jan  1 00:01:02 1970", None),
+        (429, "60", 60),
+        (429, "0", 0),
+        (429, "3seconds", 0.5),
+        (429, "NaN", 0.5),
+        (429, "-1", 0.5),
+        (503, "Thu, 01 Jan 1970 00:00:00 GMT", 0.5),
+        (503, "1.5", 0.5),
+        (503, "61", None),
+        (429, "9" * 400, None),
+    ],
+)
+async def test_bounded_retry_after(httpx_mock, monkeypatch, asynchronous, status, header, delay):
+    monkeypatch.setattr("time.time", lambda: 1)
+    monkeypatch.setattr("random.random", lambda: 0)
+    sleep = AsyncMock() if asynchronous else Mock()
+    monkeypatch.setattr("asyncio.sleep" if asynchronous else "time.sleep", sleep)
+    httpx_mock.add_response(status_code=status, headers={"Retry-After": header})
+    if delay is not None:
+        httpx_mock.add_response(json={"projects": [], "total_pages": 0})
+
+    options = {"api_key": "test", "account_id": "account", "max_retries": 1}
+
+    async def read():
+        if asynchronous:
+            async with AsyncKeito(**options) as client:
+                return [project async for project in client.projects.list()]
+        with Keito(**options) as client:
+            return list(client.projects.list())
+
+    if delay is None:
+        with pytest.raises(KeitoApiError) as exc:
+            await read()
+        assert exc.value.status_code == status
+        assert len(httpx_mock.get_requests()) == 1
+        sleep.assert_not_called()
+    else:
+        assert await read() == []
+        sleep.assert_called_once_with(delay)
+        assert len(httpx_mock.get_requests()) == 2
+
+
+def test_rfc850_year_uses_current_century_window(monkeypatch):
+    now = datetime(2075, 1, 1, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr("time.time", lambda: now)
+    response = httpx.Response(429, headers={"Retry-After": "Tuesday, 01-Jan-75 00:00:20 GMT"})
+    assert _parse_retry_after(response) == 20
